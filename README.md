@@ -4,7 +4,7 @@ Detecting surgical instruments in laparoscopic surgery video, then making the de
 
 Built on the [CholecTrack20](https://github.com/camma-public/cholectrack20) dataset: 20 laparoscopic cholecystectomy (gallbladder removal) videos, annotated at 1 fps with 7 tool classes.
 
-> **Status:** 🚧 In progress. The data pipeline is complete and verified end to end. Baseline training is next.
+> **Status:** C++ Inference in progress
 
 ---
 
@@ -36,7 +36,8 @@ ONNX  ──►  TensorRT engine (FP16 / INT8)  ──►  C++ inference app
 - [x] Train a baseline YOLO11s and report per-class results
 - [x] Extract test-set frames from video and run the final evaluation
 - [x] Export to ONNX and benchmark with ONNX Runtime
-- [ ] Build a TensorRT engine (FP16 / INT8) and compare latency and accuracy
+- [x] Build a TensorRT engine (FP16 / INT8) and compare latency and accuracy
+- [ ] Nsight-profiling
 - [ ] C++ inference application
 - [ ] Latency table: PyTorch vs. ONNX Runtime vs. TensorRT
 
@@ -46,7 +47,7 @@ ONNX  ──►  TensorRT engine (FP16 / INT8)  ──►  C++ inference app
 |---|---|---|
 | Train | 10 | 16,928 |
 | Val | 1 (VID110) | 1,713 |
-| Test | 8 | *(extracted from `.mp4`; pending)* |
+| Test | 8 | 15,281 test frames |
 
 **Classes:** grasper, bipolar, hook, scissors, clipper, irrigator, specimen-bag
 
@@ -79,14 +80,28 @@ Model size comparison (val, VID110): YOLO11s improved mAP50-95 from 0.491 → 0.
 
 ### Latency
 
-| Backend | Preprocess | Inference | Postprocess | Total | p95 inference | FPS |
-|---|---|---|---|---|---|---|
-| PyTorch | 1.0 ms | 58.7 ms | 0.3 ms | 60.0 ms | ___ ms | 16.7 |
-| ONNX Runtime (CPU) | 0.8 ms | 42.0 ms | 0.9 ms | 43.7 ms | ___ ms | 22.9 |
+# Apple M4 CPU
 
-**Conditions:** YOLO11s, Apple M4 CPU, batch size 1, 640×640 input, mean over 200 test frames after 10 warm-up runs, with the two backends alternated per frame. Times are per image.
+| Backend | Preprocess | Inference | Postprocess | Total  | FPS |
+|---|---|---|---|---|---|
+| PyTorch | 1.0 ms | 58.7 ms | 0.3 ms | 60.0 ms | 16.7 |
+| ONNX Runtime (CPU) | 0.8 ms | 42.0 ms | 0.9 ms | 43.7 ms | 22.9 |
+
+# Tesla T4, Dec 15
+
+| Backend | Inference | Total | FPS |
+|---|---|---|---|
+| PyTorch | 15.9 ms | 18.8 ms | 53.3 |
+| TensorRT FP32 | 8.4 ms | 10.9 ms | 91.7 |
+| TensorRT FP16 | 4.4 ms | 6.9 ms | 145.3 |
+| TensorRT INT8 | 5.1 ms | 7.7 ms | 129.4 |
+
+
+**Conditions:** YOLO11s, Apple M4 CPU, Tesla T4, batch size 1, 640×640 input, mean over 200 test frames after 10 warm-up runs, with the two backends alternated per frame. Times are per image.
 
 ONNX Runtime runs inference about 1.4× faster than PyTorch on the same CPU, with matching detections (verified on test frames: same classes, confidence within 0.001, boxes within 0.04 px). TensorRT results on an NVIDIA T4 are next.
+
+INT8 resulted in a slower total time compared to FP16 which was a surprising result. This may be due to the fact that not a lot of the nodes remained in FP16 which can slow down the process when converting the data (Quantize/Dequantize) from INT8 to non-INT8. Only 108/672 nodes were quantized.
 
 ## Run it
 
