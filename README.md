@@ -61,6 +61,7 @@ Every decision and the evidence behind it is recorded in [docs/converter.md](doc
 - **Labels with missing images are skipped** (20 in train) and reported rather than silently dropped.
 - **The test set ships as video,** so frames are extracted at the labeled frame IDs.
 - **Boxes cover tool tips,** not whole instruments, so predictions should be read the same way.
+- **Boxes clipped** Boxes extending past the image border are clipped to the frame (946 edges across all splits). One box lying entirely outside the image is dropped.
 
 ## Results
 
