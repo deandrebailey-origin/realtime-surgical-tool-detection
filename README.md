@@ -38,7 +38,8 @@ ONNX  ──►  TensorRT engine (FP16 / INT8)  ──►  C++ inference app
 - [x] Export to ONNX and benchmark with ONNX Runtime
 - [x] Build TensorRT engines (FP32 / FP16 / INT8) and compare latency and accuracy
 - [x] Latency tables: PyTorch vs. ONNX Runtime (CPU) and PyTorch vs. TensorRT (GPU)
-- [ ] Profile with Nsight Systems (kernel timeline, INT8↔FP16 conversion cost)
+- [x] Per-layer TensorRT profile (FP16 vs. INT8)
+- [ ] Profile with Nsight Systems (kernel timeline with CUDA graph replay)
 - [ ] Test larger batch sizes (FP16 vs. INT8)
 - [ ] C++ inference application
 
@@ -103,7 +104,7 @@ ONNX Runtime runs inference about 1.4× faster than PyTorch on the same CPU, wit
 | TensorRT FP16 | 1.3 ms | **4.2 ms** | 1.1 ms | **6.6 ms** | 4.9 ms | **152.4** | 91 MiB |
 | TensorRT INT8 | 1.3 ms | 5.0 ms | 1.1 ms | 7.4 ms | 5.0 ms | 134.7 | 57 MiB |
 
-**Conditions:** YOLO11s, NVIDIA Tesla T4 (Kaggle), TensorRT 11, batch size 1, 640×640 input, mean over 200 test frames (VID01) after 10 warm-up runs, all four backends in one session. Times are per image. A separate session gave the same results within 0.4 ms.
+**Conditions:** YOLO11s, NVIDIA Tesla T4 (Kaggle), TensorRT 11, batch size 1, 640×640 input, mean over 200 test frames (VID01) after 10 warm-up runs, all four backends in one session. Times are per image. A separate session gave the same results within 0.4 ms. Ultralytics runs TensorRT engines by replaying a recorded CUDA graph, which cuts per-kernel launch overhead; these numbers include that.
 
 TensorRT FP16 runs inference **3.7× faster** than PyTorch on the same GPU (15.5 → 4.2 ms), and the full pipeline reaches about 150 FPS.
 
@@ -124,10 +125,22 @@ The INT8 engine uses entropy (KL) calibration on 500 validation images. Of 672 n
 
 **Accuracy held.** mAP50 changed by +0.001 and mAP50-95 by −0.001. Calibration picks a clipping threshold T for each activation tensor: clipping a few rare outliers makes the step size (T / 127) smaller, so most values get a small rounding error. The output layers (DFL softmax, box decoding) stayed in FP16, so the final boxes and scores don't pick up extra rounding.
 
-**But INT8 was slower than FP16 at batch 1** (5.0 vs. 4.2 ms inference, about 19% slower). Two reasons:
+**But INT8 was slower than FP16 at batch 1** (5.0 vs. 4.2 ms inference, about 19% slower). A per-layer profile ([`scripts/profile_layers.py`](scripts/profile_layers.py), TensorRT's `IProfiler`, 200 test frames) shows why:
 
-- **The model is memory-bound at batch 1.** YOLO11s needs 21.4 GFLOPs per image, which is about 0.33 ms of math at the T4's FP16 peak, against 4.2 ms measured. Most of the time goes to moving weights and activations through memory and launching kernels, so INT8's faster math has little to speed up.
-- **INT8↔FP16 conversions add work.** Wherever data crosses between an INT8 layer and an FP16 layer, it has to be quantized or dequantized: extra kernels and extra memory traffic.
+| Layer group | FP16 | INT8 |
+|---|---|---|
+| Convolutions | 4.13 ms | 4.10 ms |
+| Format conversions (quantize/dequantize, reformat, cast) | 0.17 ms | 0.67 ms |
+| Other | 1.20 ms | 0.70 ms |
+| **Total (profiled)** | **5.50 ms** (217 layers) | **5.47 ms** (214 layers) |
+
+- **INT8 math does help the big convolutions.** The heavy downsampling convs in the backbone ran 25–42% faster in INT8 (for example `model.3`: 0.169 → 0.102 ms).
+- **But other convolutions got slower**, such as one detection-head conv (0.093 → 0.170 ms), so total conv time barely changed.
+- **Converting between INT8 and FP16 adds about 0.5 ms** (0.17 → 0.67 ms), with no net conv savings to offset it.
+
+The model is also mostly memory- and launch-bound at batch 1: YOLO11s needs 21.4 GFLOPs per image, about 0.33 ms of math at the T4's FP16 peak, against 4.2 ms measured. That limits how much faster math can help overall.
+
+Profiling disables the CUDA graph and adds timing between layers, so profiled totals are higher than the benchmark and the two engines come out about equal. The full 0.8 ms gap only appears with CUDA graph replay; a Nsight Systems timeline is the next step to explain it. The category split is approximate, because fused layers are grouped by name.
 
 INT8 still has a clear win on size: the engine is 57 MiB vs. 91 MiB for FP16, with less GPU memory at runtime. It should also gain on speed at larger batch sizes, where the GPU becomes compute-bound (not yet tested).
 
@@ -169,6 +182,13 @@ model.export(format="engine", imgsz=640, device=0, quantize=8,
              data="data.yaml", fraction=500)                          # INT8, calibrated on 500 val images
 ```
 
+Per-layer profile of the engines (on the same GPU):
+
+```bash
+python scripts/profile_layers.py --engines yolo11s_fp16.engine yolo11s_int8.engine \
+    --images yolo/images/test
+```
+
 Secrets are never stored in code. Synapse login uses `~/.synapseConfig`, and the access key comes from an environment variable.
 
 ## Project structure
@@ -186,6 +206,7 @@ scripts/
   export_onnx.py       export trained weights to ONNX
   verify_onnx.py       check ONNX detections match PyTorch
   benchmark.py         CPU latency benchmark (PyTorch vs. ONNX Runtime)
+  profile_layers.py    per-layer TensorRT timing (FP16 vs. INT8) with IProfiler
 docs/
   dataset.md           dataset format and label fields
   converter.md         conversion plan, decisions, and data issues
