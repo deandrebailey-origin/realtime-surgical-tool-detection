@@ -39,7 +39,8 @@ ONNX  ──►  TensorRT engine (FP16 / INT8)  ──►  C++ inference app
 - [x] Build TensorRT engines (FP32 / FP16 / INT8) and compare latency and accuracy
 - [x] Latency tables: PyTorch vs. ONNX Runtime (CPU) and PyTorch vs. TensorRT (GPU)
 - [x] Per-layer TensorRT profile (FP16 vs. INT8)
-- [ ] Profile with Nsight Systems (kernel timeline with CUDA graph replay)
+- [x] Profile with Nsight Systems (kernel timeline with CUDA graph replay)
+- [ ] Profile the main INT8 conv kernel with Nsight Compute
 - [ ] Test larger batch sizes (FP16 vs. INT8)
 - [ ] C++ inference application
 
@@ -125,22 +126,20 @@ The INT8 engine uses entropy (KL) calibration on 500 validation images. Of 672 n
 
 **Accuracy held.** mAP50 changed by +0.001 and mAP50-95 by −0.001. Calibration picks a clipping threshold T for each activation tensor: clipping a few rare outliers makes the step size (T / 127) smaller, so most values get a small rounding error. The output layers (DFL softmax, box decoding) stayed in FP16, so the final boxes and scores don't pick up extra rounding.
 
-**But INT8 was slower than FP16 at batch 1** (5.0 vs. 4.2 ms inference, about 19% slower). A per-layer profile ([`scripts/profile_layers.py`](scripts/profile_layers.py), TensorRT's `IProfiler`, 200 test frames) shows why:
+**But INT8 was slower than FP16 at batch 1** (5.0 vs. 4.2 ms inference, about 19% slower). I profiled both engines two ways.
 
-| Layer group | FP16 | INT8 |
+**Nsight Systems (real conditions).** `nsys` recorded every GPU kernel over 60 test frames with CUDA graph replay on (`--cuda-graph-trace=node`), the same way the benchmark runs:
+
+| | FP16 | INT8 |
 |---|---|---|
-| Convolutions | 4.13 ms | 4.10 ms |
-| Format conversions (quantize/dequantize, reformat, cast) | 0.17 ms | 0.67 ms |
-| Other | 1.20 ms | 0.70 ms |
-| **Total (profiled)** | **5.50 ms** (217 layers) | **5.47 ms** (214 layers) |
+| GPU kernel time per image | ~3.8 ms | ~5.2 ms |
+| Convolution kernels per image (approx.) | ~2.2 ms | ~3.5 ms |
 
-- **INT8 math does help the big convolutions.** The heavy downsampling convs in the backbone ran 25–42% faster in INT8 (for example `model.3`: 0.169 → 0.102 ms).
-- **But other convolutions got slower**, such as one detection-head conv (0.093 → 0.170 ms), so total conv time barely changed.
-- **Converting between INT8 and FP16 adds about 0.5 ms** (0.17 → 0.67 ms), with no net conv savings to offset it.
+- **INT8 is slower mainly because its convolution kernels take longer in total.** One INT8 kernel (`trt_turing_int8_i8816cudnn_int8_128x128_small`) handles most layers and accounts for 45% of GPU time. FP16 uses several kernels tuned to different layer shapes.
+- **Format conversions add a smaller extra cost.** INT8 kernels work in the NC32HW32 layout (channels in groups of 32), so the engine also runs layout and quantize kernels such as `nc32hw32ToNc32hw32` and `nchwToNcqhw4`.
+- Likely reasons, still to be confirmed with Nsight Compute: padding channels to groups of 32, fewer optimized INT8 kernels on the T4 (Turing), and small layers that are limited by memory rather than math. YOLO11s needs only 21.4 GFLOPs per image, about 0.33 ms of math at the T4's FP16 peak.
 
-The model is also mostly memory- and launch-bound at batch 1: YOLO11s needs 21.4 GFLOPs per image, about 0.33 ms of math at the T4's FP16 peak, against 4.2 ms measured. That limits how much faster math can help overall.
-
-Profiling disables the CUDA graph and adds timing between layers, so profiled totals are higher than the benchmark and the two engines come out about equal. The full 0.8 ms gap only appears with CUDA graph replay; a Nsight Systems timeline is the next step to explain it. The category split is approximate, because fused layers are grouped by name.
+**Per-layer profile ([`scripts/profile_layers.py`](scripts/profile_layers.py), TensorRT's `IProfiler`).** This times each layer separately, which requires turning off the CUDA graph. It showed that the large backbone convolutions do get 25–42% faster in INT8 (for example `model.3`: 0.169 → 0.102 ms) while some others get slower (one detection-head conv: 0.093 → 0.170 ms). But it adds a similar overhead to every layer (FP16 conv layers: 4.13 ms profiled vs. ~2.2 ms in Nsight), which hides the overall difference: profiled totals came out about equal (5.50 vs. 5.47 ms). The Nsight numbers match the benchmark, so they are the ones to trust for totals.
 
 INT8 still has a clear win on size: the engine is 57 MiB vs. 91 MiB for FP16, with less GPU memory at runtime. It should also gain on speed at larger batch sizes, where the GPU becomes compute-bound (not yet tested).
 
